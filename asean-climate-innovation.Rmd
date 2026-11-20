@@ -1,0 +1,782 @@
+---
+title: "Climate Innovation in ASEAN countries"
+author: "Ralf Martin"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: kable
+    theme: flatly
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+# htmltools escapes non-ASCII to <U+xxxx> when LC_CTYPE is not UTF-8.
+invisible(Sys.setlocale("LC_CTYPE", "C.UTF-8"))
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5, dpi = 110)
+# Embed every knitr figure as an inline base64 data URI, so the HTML is
+# self-contained deterministically even alongside the interactive widgets.
+knitr::opts_knit$set(upload.fun = knitr::image_uri)
+
+library(DBI)
+library(duckdb)
+library(ggplot2)
+library(scales)
+library(ggrepel)
+library(ggiraph)
+library(countrycode)
+library(htmltools)
+
+cname <- function(x) {
+  nm <- countrycode::countrycode(x, "iso2c", "country.name", warn = FALSE)
+  ifelse(is.na(nm), x, nm)
+}
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+# The iseapp "database": parquet files read directly by DuckDB.
+extdata <- getOption("asean.extdata", "../iseapp/inst/extdata")
+bigdata <- getOption("asean.bigdata", "../iseapp/.bigdata")
+stopifnot(dir.exists(extdata))
+
+con <- dbConnect(duckdb())
+knitr::knit_hooks$set(document = function(x) {
+  dbDisconnect(con, shutdown = TRUE); x
+})
+
+pq <- function(name) file.path(extdata, paste0(name, ".parquet"))
+for (tbl in c("patents_x_tech", "country_lookup", "tech_lookup")) {
+  dbExecute(con, sprintf("CREATE VIEW %s AS SELECT * FROM read_parquet(%s)",
+                         tbl, dbQuoteString(con, pq(tbl))))
+}
+dbExecute(con, sprintf("CREATE VIEW patent_database_raw AS SELECT * FROM read_parquet(%s)",
+                       dbQuoteString(con, pq("patent_database"))))
+
+# Country attribution combines inventor and holder (assignee) location. For
+# well-known offshore locations a holder-only link says little about where the
+# innovating happens, so those rows are dropped unless the harmonised INVENTOR
+# map shows an inventor there. Same rule as the green-technology report.
+TAX_HAVENS <- c("KY", "VG", "BM", "BS", "PA", "BB")
+INVMAP <- file.path(bigdata, "inventor_countries_harm.parquet")
+if (file.exists(INVMAP)) {
+  dbExecute(con, sprintf("CREATE VIEW inventor_countries AS SELECT * FROM read_parquet(%s)",
+                         dbQuoteString(con, INVMAP)))
+  dbExecute(con, sprintf("
+    CREATE VIEW patent_database AS
+    SELECT p.* FROM patent_database_raw p
+    WHERE p.ctry_code IS NULL
+       OR p.ctry_code NOT IN (%s)
+       OR EXISTS (SELECT 1 FROM inventor_countries ic
+                  WHERE ic.docdb_family_id = p.docdb_family_id
+                    AND ic.person_ctry_code = p.ctry_code)",
+    paste(sprintf("'%s'", TAX_HAVENS), collapse = ", ")))
+} else {
+  message("inventor map not found at ", INVMAP, " — tax-haven filter skipped")
+  dbExecute(con, "CREATE VIEW patent_database AS SELECT * FROM patent_database_raw")
+}
+
+q <- function(sql) dbGetQuery(con, sql)
+
+# Green / climate technology = the full CPC Y02 umbrella, as carried by the
+# iseapp "Green Technology" tech group (mitigation AND adaptation).
+dbExecute(con, "
+  CREATE TEMP TABLE green_fams AS
+  SELECT DISTINCT t.docdb_family_id
+  FROM patents_x_tech t
+  JOIN tech_lookup tl ON t.technology = tl.technology
+  WHERE tl.tech_group = 'Green Technology'")
+
+# ── Groups ────────────────────────────────────────────────────────────────────
+# ASEAN's eleven members (Timor-Leste joined in October 2025). ASEAN is tested
+# FIRST in every CASE below, so the four groups are mutually exclusive at
+# country level: Singapore and Brunei leave the HIC group, the other members
+# leave EMDE ex China. See the note under Figure 1.
+ASEAN <- c("BN", "KH", "ID", "LA", "MY", "MM", "PH", "SG", "TH", "VN", "TL")
+ASEAN_SQL <- paste(sprintf("'%s'", ASEAN), collapse = ", ")
+
+GRPS  <- c("HIC", "EMDE ex China", "China", "ASEAN")
+COLS4 <- c(HIC = "#2c7fb8", `EMDE ex China` = "#d95f0e",
+           China = "#984ea3", ASEAN = "#1b9e77")
+# ASEAN in bold in every legend / axis, as the focus group.
+LABS4 <- lapply(GRPS, function(v) if (v == "ASEAN") bquote(bold("ASEAN")) else v)
+
+grp_case <- sprintf("CASE WHEN p.ctry_code IN (%s) THEN 'ASEAN'
+       WHEN p.ctry_code = 'CN' THEN 'China'
+       WHEN cl.is_hic THEN 'HIC'
+       WHEN cl.is_lmic_excl_china THEN 'EMDE ex China' END", ASEAN_SQL)
+```
+
+<style>
+body.html_document, body {
+  font-family: Georgia, "Iowan Old Style", "Source Serif Pro", serif;
+  font-size: 16.5px;
+  line-height: 1.6;
+  color: #1d1d1d;
+}
+h1, h2, h3, h4, h5, h6, h1.title, .h1, .h2, .h3 {
+  font-family: Georgia, "Iowan Old Style", "Source Serif Pro", serif;
+}
+h1.title {
+  font-family: "Source Sans Pro", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  font-size: 5.85rem;
+  font-weight: 300;
+  line-height: 1.08;
+  letter-spacing: -0.015em;
+}
+h2.figtitle,
+.section.level2.figtitle > h2 {
+  font-size: 18px !important;
+  font-weight: 700 !important;
+  color: #555 !important;
+  border: none !important;
+  margin: 40px 0 10px !important;
+}
+.fignote {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #666;
+  margin: 10px 0 34px;
+}
+.fignote::before {
+  content: "\00A9 KEVCE";
+  display: block;
+  text-align: right;
+  font-size: 11px;
+  font-weight: 400;
+  font-style: normal;
+  color: #999;
+  margin-bottom: 8px;
+}
+.main-container img,
+.html-widget,
+.girafe_container_std {
+  margin-top: 14px;
+  margin-bottom: 14px;
+}
+.tocify { left: auto; right: 0; margin-left: 0; margin-right: 2%; }
+.col-xs-12.col-sm-4.col-md-3 { float: right; }
+.toc-content { float: left; }
+</style>
+
+# Introduction
+
+Southeast Asia is where the climate problem and the growth problem meet. The ASEAN
+economies are among the most exposed in the world to sea-level rise, heat and storm
+damage, and at the same time among the fastest-growing sources of energy demand —
+which is why the region is usually discussed as a place where climate technology has
+to be *deployed*. The question here is a different one: is ASEAN also a place where
+climate technology is *invented*?
+
+This note takes the figures from our
+[green-technology innovation dashboard](green-technology-innovation.html) and adds
+ASEAN as a country group in its own right. Throughout, innovation is assigned to
+countries by the location of the inventors and of the patent owner, and "climate
+technology" means the full
+[CPC Y02](https://worldwide.espacenet.com/patent/cpc-browser#!/CPC=Y02)
+classification — mitigation and adaptation together. The underlying data is the
+[Innovation Strategy Explorer](https://mondpanther-iseapp2.share.connect.posit.cloud/)
+patent database, covering 2013-2022.
+
+The short answer: **ASEAN invents very little climate technology, and what it invents
+is unusually valuable.** Both halves of that sentence matter, and the two figures
+below are each about one of them.
+
+## Figure 1: Climate technology innovation — counts, citations, value and returns by country group (2013-2022) {.figtitle}
+
+```{r fig1-combined, echo=FALSE, results='asis'}
+# Interactive Figure 1: the reader toggles between ALL innovations and
+# MULTI-COUNTRY patents (docdb_family_size >= 2), and picks a metric. Both
+# universes are rendered to self-contained PNG data URIs and swapped by JS, so
+# the interactivity survives in the self-contained HTML.
+SET_COLORS <- c(`Green tech` = "#2e8b57", `All innovations` = "#999999")
+
+fig1_build <- function(multi_only = FALSE) {
+  w <- if (multi_only) "AND p.fam_size_min2" else ""
+
+  # --- (a) Donut of innovation counts by country group ---
+  donut <- q(sprintf("
+    SELECT grp, count(*) AS n
+    FROM (SELECT DISTINCT %s AS grp, p.docdb_family_id
+          FROM patent_database p
+          JOIN green_fams a ON p.docdb_family_id = a.docdb_family_id
+          JOIN country_lookup cl ON p.ctry_code = cl.ctry_code
+          WHERE p.ctry_code IS NOT NULL %s)
+    WHERE grp IS NOT NULL GROUP BY grp", grp_case, w))
+  donut$grp <- factor(donut$grp, levels = GRPS)
+  donut <- donut[order(donut$grp), ]
+  donut$pct   <- donut$n / sum(donut$n)
+  donut$label <- paste0(scales::comma(donut$n), "\n",
+                        scales::percent(donut$pct, accuracy = 0.1))
+  if (!multi_only) donut <<- donut   # expose for the fignote / text
+
+  # Slices below 3% are illegible inside the ring, so those labels go outside
+  # it (at a larger radius), coloured by group.
+  donut$inside <- donut$pct >= 0.03
+  p_donut <- ggplot(donut, aes(x = 2, y = n, fill = grp)) +
+    geom_col(width = 1, colour = "white") +
+    coord_polar(theta = "y") +
+    xlim(0.5, 3.1) +
+    geom_text(aes(label = ifelse(inside, label, "")),
+              position = position_stack(vjust = 0.5),
+              colour = "white", fontface = "bold", size = 3.4) +
+    geom_text(aes(x = 2.72, label = ifelse(inside, "", label), colour = grp),
+              position = position_stack(vjust = 0.5),
+              fontface = "bold", size = 3.1, show.legend = FALSE) +
+    scale_fill_manual(name = NULL, values = COLS4,
+                      breaks = GRPS, labels = LABS4) +
+    scale_colour_manual(values = COLS4, guide = "none") +
+    labs(caption = "(a) Climate technology innovations") +
+    theme_void(base_size = 12) +
+    theme(plot.caption = element_text(hjust = 0.5, size = 11, face = "bold",
+                                      margin = margin(t = 6)))
+
+  # --- (b) Average forward citations ---
+  gcit <- q(sprintf("
+    WITH g AS (
+      SELECT DISTINCT ON (grp, docdb_family_id) * FROM (
+        SELECT %s AS grp,
+               p.docdb_family_id, p.cit_count,
+               (a.docdb_family_id IS NOT NULL) AS is_green
+        FROM patent_database p
+        JOIN country_lookup cl ON p.ctry_code = cl.ctry_code
+        LEFT JOIN green_fams a ON p.docdb_family_id = a.docdb_family_id
+        WHERE p.ctry_code IS NOT NULL AND p.ev_global IS NOT NULL %s))
+    SELECT grp,
+      avg(CASE WHEN is_green THEN cit_count END) AS cit_green,
+      stddev_samp(CASE WHEN is_green THEN cit_count END) AS cit_green_sd,
+      count(CASE WHEN is_green THEN cit_count END) AS cit_green_n,
+      avg(cit_count) AS cit_all,
+      stddev_samp(cit_count) AS cit_all_sd,
+      count(cit_count) AS cit_all_n
+    FROM g WHERE grp IS NOT NULL GROUP BY grp", grp_case, w))
+  gcit$grp <- factor(gcit$grp, levels = GRPS)
+
+  dcit <- data.frame(
+    grp = rep(gcit$grp, 2),
+    Set = factor(rep(c("Green tech", "All innovations"), each = nrow(gcit)),
+                 levels = c("Green tech", "All innovations")),
+    val = c(gcit$cit_green, gcit$cit_all),
+    se  = c(gcit$cit_green_sd / sqrt(gcit$cit_green_n),
+            gcit$cit_all_sd  / sqrt(gcit$cit_all_n)))
+  dcit$lo <- pmax(0, dcit$val - 1.96 * dcit$se)
+  dcit$hi <- dcit$val + 1.96 * dcit$se
+
+  p_cit <- ggplot(dcit, aes(x = grp, y = val, fill = Set)) +
+    geom_col(position = position_dodge(width = 0.7), width = 0.62) +
+    geom_hline(yintercept = gcit$cit_all[gcit$grp == "HIC"],
+               linetype = "dotted", colour = "grey30", linewidth = 0.5) +
+    geom_errorbar(aes(ymin = lo, ymax = hi),
+                  position = position_dodge(width = 0.7), width = 0.16,
+                  linewidth = 0.4, colour = "grey25") +
+    geom_text(aes(label = sprintf("%.2f", val), y = hi),
+              position = position_dodge(width = 0.7), vjust = -0.5, size = 3) +
+    scale_fill_manual(values = SET_COLORS) +
+    scale_x_discrete(breaks = GRPS, labels = LABS4) +
+    labs(x = NULL, y = "Average forward citations per family", fill = NULL,
+         caption = "Average forward citations per family") +
+    theme_minimal(base_size = 12) +
+    theme(plot.caption = element_text(hjust = 0.5, size = 11, face = "bold",
+                                      margin = margin(t = 6)))
+
+  # --- (c)/(d) Mean spillover value and returns to R&D ---
+  g4 <- q(sprintf("
+    WITH cf AS (
+      SELECT DISTINCT ON (grp, docdb_family_id) * FROM (
+        SELECT %s AS grp,
+               p.docdb_family_id, p.ev_global, p.cost, p.pv, p.alpha,
+               (a.docdb_family_id IS NOT NULL) AS is_green
+        FROM patent_database p
+        JOIN country_lookup cl ON p.ctry_code = cl.ctry_code
+        LEFT JOIN green_fams a ON p.docdb_family_id = a.docdb_family_id
+        WHERE p.ctry_code IS NOT NULL AND p.ev_global IS NOT NULL %s)),
+    g AS (
+      SELECT cf.*,
+             CASE WHEN cf.cost > 0 THEN ((cf.alpha+1)/cf.cost)*cf.ev_global*(CASE WHEN cf.pv<=2*cf.cost THEN 1 ELSE 0 END) END AS istg
+      FROM cf)
+    SELECT grp,
+      avg(CASE WHEN is_green THEN ev_global END) AS evg_green, stddev_samp(CASE WHEN is_green THEN ev_global END) AS evg_green_sd, count(CASE WHEN is_green THEN ev_global END) AS evg_green_n,
+      avg(ev_global) AS evg_all, stddev_samp(ev_global) AS evg_all_sd, count(ev_global) AS evg_all_n,
+      avg(CASE WHEN is_green THEN istg END) AS isg_green, stddev_samp(CASE WHEN is_green THEN istg END) AS isg_green_sd, count(CASE WHEN is_green THEN istg END) AS isg_green_n,
+      avg(istg) AS isg_all, stddev_samp(istg) AS isg_all_sd, count(istg) AS isg_all_n
+    FROM g WHERE grp IS NOT NULL GROUP BY grp", grp_case, w))
+  g4$grp <- factor(g4$grp, levels = GRPS)
+  g4 <- g4[order(g4$grp), ]
+  if (!multi_only) g4all <<- g4      # expose for the text
+
+  panel <- function(col_green, col_all, ylab, caption, fmt = "%.2f", mult = 1) {
+    mk <- function(base) {
+      avg <- g4[[base]] * mult
+      se  <- g4[[paste0(base, "_sd")]] / sqrt(g4[[paste0(base, "_n")]]) * mult
+      data.frame(avg = avg, lo = avg - 1.96 * se, hi = avg + 1.96 * se)
+    }
+    da <- mk(col_green); dl <- mk(col_all)
+    d <- data.frame(
+      grp = rep(g4$grp, 2),
+      Set = factor(rep(c("Green tech", "All innovations"), each = nrow(g4)),
+                   levels = c("Green tech", "All innovations")),
+      val = c(da$avg, dl$avg), lo = c(da$lo, dl$lo), hi = c(da$hi, dl$hi))
+    hic_ref <- g4[[col_all]][g4$grp == "HIC"] * mult   # HIC all-innovations mean
+    ggplot(d, aes(x = grp, y = val, fill = Set)) +
+      geom_col(position = position_dodge(width = 0.7), width = 0.62) +
+      geom_hline(yintercept = hic_ref,
+                 linetype = "dotted", colour = "grey30", linewidth = 0.5) +
+      geom_errorbar(aes(ymin = lo, ymax = hi),
+                    position = position_dodge(width = 0.7), width = 0.16,
+                    linewidth = 0.4, colour = "grey25") +
+      geom_text(aes(label = sprintf(fmt, val), y = hi),
+                position = position_dodge(width = 0.7), vjust = -0.5, size = 2.8) +
+      scale_fill_manual(values = SET_COLORS) +
+      scale_x_discrete(breaks = GRPS, labels = LABS4) +
+      labs(x = NULL, y = ylab, fill = NULL, caption = caption) +
+      theme_minimal(base_size = 12) +
+      theme(plot.caption = element_text(hjust = 0.5, size = 11, face = "bold",
+                                        margin = margin(t = 6)))
+  }
+
+  p_val <- panel("evg_green", "evg_all", "Average global spillover value ($ million)",
+                 "Average global spillover value", "$%.2f")
+  p_ret <- panel("isg_green", "isg_all", "Average global returns to R&D (%)",
+                 "Global returns from additional R&D", "%.1f", mult = 100)
+
+  list(donut = p_donut + theme(legend.position = "bottom"),
+       cit   = p_cit   + theme(legend.position = "bottom"),
+       val   = p_val   + theme(legend.position = "bottom"),
+       ret   = p_ret   + theme(legend.position = "bottom"))
+}
+
+save_uri <- function(p, w, h) {
+  f <- tempfile(fileext = ".png")
+  ggplot2::ggsave(f, p, width = w, height = h, dpi = 110)
+  knitr::image_uri(f)
+}
+uris <- list()
+for (u in c("all", "multi")) {
+  P <- fig1_build(u == "multi")
+  uris[[u]] <- list(donut = save_uri(P$donut, 5.6, 5.2),
+                    cit   = save_uri(P$cit,   7.2, 5.2),
+                    val   = save_uri(P$val,   7.2, 5.2),
+                    ret   = save_uri(P$ret,   7.2, 5.2))
+}
+
+img <- function(id, uri, hidden) sprintf(
+  '<img id="%s" src="%s" style="max-width:100%%;height:auto;%s">',
+  id, uri, if (hidden) "display:none;" else "")
+
+donut_imgs <- paste0(img("d-all",   uris$all$donut,   FALSE),
+                     img("d-multi", uris$multi$donut, TRUE))
+metric_imgs <- ""
+for (u in c("all", "multi")) for (k in c("cit", "val", "ret"))
+  metric_imgs <- paste0(metric_imgs,
+    img(sprintf("m-%s-%s", u, k), uris[[u]][[k]], !(u == "all" && k == "val")))
+
+cat(sprintf('
+<style>
+.f1switch{position:relative;display:inline-block;width:44px;height:22px;vertical-align:middle;margin:0 8px;}
+.f1switch input{opacity:0;width:0;height:0;}
+.f1slide{position:absolute;cursor:pointer;inset:0;background:#bbb;border-radius:22px;transition:.2s;}
+.f1slide:before{content:"";position:absolute;height:16px;width:16px;left:3px;bottom:3px;background:#fff;border-radius:50%%;transition:.2s;}
+.f1switch input:checked + .f1slide{background:#2c7fb8;}
+.f1switch input:checked + .f1slide:before{transform:translateX(22px);}
+.f1cur{font-weight:bold;} .f1off{color:#888;}
+</style>
+<div style="font-family:sans-serif;font-size:14px;margin-bottom:10px;">
+  <strong>Universe:</strong>
+  <span id="f1lab-all" class="f1cur">All innovations</span>
+  <label class="f1switch"><input type="checkbox" id="f1u" onchange="f1upd()"><span class="f1slide"></span></label>
+  <span id="f1lab-multi" class="f1off">Multi-country patents</span>
+  &nbsp;&nbsp; <strong>Metric:</strong>
+  <select id="f1m" onchange="f1upd()" style="margin-left:6px;">
+    <option value="val" selected>Average global spillover value</option>
+    <option value="cit">Average forward citations</option>
+    <option value="ret">Average global returns to R&amp;D</option>
+  </select>
+</div>
+<div style="display:flex;flex-wrap:nowrap;align-items:center;gap:12px;">
+  <div style="flex:0 0 40%%;">%s</div>
+  <div style="flex:1 1 60%%;">%s</div>
+</div>
+<script>
+function f1upd(){
+  var u=document.getElementById("f1u").checked?"multi":"all";
+  var m=document.getElementById("f1m").value;
+  document.getElementById("f1lab-all").className   = (u==="all")  ? "f1cur" : "f1off";
+  document.getElementById("f1lab-multi").className = (u==="multi")? "f1cur" : "f1off";
+  document.getElementById("d-all").style.display=(u==="all")?"":"none";
+  document.getElementById("d-multi").style.display=(u==="multi")?"":"none";
+  ["all","multi"].forEach(function(uu){["cit","val","ret"].forEach(function(kk){
+    document.getElementById("m-"+uu+"-"+kk).style.display=(uu===u&&kk===m)?"":"none";
+  });});
+}
+</script>', donut_imgs, metric_imgs))
+```
+
+::: fignote
+**Note.** Interactive. The **donut** (left) always shows the number of
+climate-technology innovations by country group (total
+`r scales::comma(sum(donut$n))` observations for all innovations); labels for
+slices under 3% are drawn outside the ring. The **Metric** dropdown selects the
+panel on the right — **average global spillover value** (default; expected global
+spillover value, **\$ million**), **average forward citations per family**, or
+**average global returns from additional R&D** (the returns-to-R&D index:
+expected spillover value scaled by R&D cost and patent survival, over innovations
+with an estimated positive R&D cost, ×100). The **Universe** toggle switches
+between **all innovations** and **multi-country patents** (families filed in at
+least two jurisdictions). In each metric panel the green and grey bars are climate
+technology vs all innovations, the **dotted horizontal line** marks the HIC
+all-innovations average as a common reference, and error bars are **95% confidence
+intervals** for the mean (mean ± 1.96·SE).
+
+**On the ASEAN group.** ASEAN is tested first, so the four groups are mutually
+exclusive at country level: **Singapore and Brunei are counted in ASEAN, not in
+HIC**, and the other ASEAN members are counted in ASEAN, not in EMDE ex China.
+Compared with the three-group version of this figure, that moves
+`r scales::comma(637595 - donut$n[donut$grp == "HIC"])` observations out of HIC and
+`r scales::comma(20853 - donut$n[donut$grp == "EMDE ex China"])` out of EMDE ex
+China — small enough that those two bars are effectively unchanged. Innovations are
+attributed to groups by inventor and owner location with one observation per family
+within each group, so a family with inventors in two groups appears in both and the
+counts sum to more than the number of distinct families.
+:::
+
+ASEAN accounts for `r scales::percent(donut$pct[donut$grp == "ASEAN"], accuracy = 0.01)`
+of world climate-technology innovation — `r scales::comma(donut$n[donut$grp == "ASEAN"])`
+innovations against China's `r scales::comma(donut$n[donut$grp == "China"])`. On the
+count panel, ASEAN is the thin sliver you have to read the label to find.
+
+Switch the **Metric** to average spillover value and the picture inverts. ASEAN's
+climate innovations are worth **`r sprintf("$%.2f million", g4all$evg_green[g4all$grp == "ASEAN"])`**
+each in expected global spillover value — more than the HIC average
+(`r sprintf("$%.2f million", g4all$evg_green[g4all$grp == "HIC"])`), more than EMDE ex
+China (`r sprintf("$%.2f million", g4all$evg_green[g4all$grp == "EMDE ex China"])`), and
+roughly three times the Chinese figure
+(`r sprintf("$%.2f million", g4all$evg_green[g4all$grp == "China"])`). The returns-to-R&D
+metric tells the same story. In every group the green bar sits above the grey one —
+climate innovation is more valuable than the average innovation everywhere — but the
+gap is widest in ASEAN.
+
+Two caveats before reading too much into that. First, it is a small sample:
+`r scales::comma(donut$n[donut$grp == "ASEAN"])` innovations is less than one
+three-hundredth of the HIC count, and the confidence interval on the ASEAN bar is
+visibly wider than on the others. Second, it is a concentrated sample — see the
+table below.
+
+## Table 1: Climate innovations by ASEAN member {.figtitle}
+
+```{r asean-table}
+at <- q(sprintf("
+  SELECT p.ctry_code,
+         count(DISTINCT p.docdb_family_id) AS green_n,
+         count(DISTINCT CASE WHEN p.fam_size_min2 THEN p.docdb_family_id END) AS green_multi,
+         avg(CASE WHEN p.ev_global IS NOT NULL THEN p.ev_global END) AS evg
+  FROM patent_database p
+  JOIN green_fams g ON p.docdb_family_id = g.docdb_family_id
+  WHERE p.ctry_code IN (%s)
+  GROUP BY 1 ORDER BY green_n DESC", ASEAN_SQL))
+at$Country <- cname(at$ctry_code)
+knitr::kable(
+  data.frame(
+    Country = at$Country,
+    `Climate innovations` = scales::comma(at$green_n),
+    `of which multi-country` = scales::comma(at$green_multi),
+    `Average global spillover value ($m)` = sprintf("%.2f", at$evg),
+    `Share of ASEAN total` = scales::percent(at$green_n / sum(at$green_n), accuracy = 0.1),
+    check.names = FALSE),
+  align = "lrrrr")
+```
+
+::: fignote
+**Note.** Climate-technology innovations 2013-2022 by ASEAN member, counted as
+distinct patent families attributed to the country by inventor or owner location.
+A family with inventors in two ASEAN countries is counted once for each, so the
+column sums slightly exceed the ASEAN group total in Figure 1. Members with no
+climate families in the window do not appear.
+:::
+
+Singapore alone is
+`r scales::percent(at$green_n[at$ctry_code == "SG"] / sum(at$green_n), accuracy = 0.1)`
+of ASEAN's climate innovation. That is the honest caveat on the value result above:
+"ASEAN innovates valuable climate technology" is, to a first approximation, a
+statement about Singapore — a high-income economy with a research base and a patent
+system that behaves like other advanced economies. The Philippines, Malaysia,
+Thailand, Vietnam and Indonesia together contribute under two thousand climate
+innovations across a decade, for a combined population of more than 600 million.
+
+# Heterogeneity across countries
+
+The group averages hide a great deal. Figure 2 puts each country separately on two
+benchmarks. The vertical axis plots the country's climate average relative to the
+**global climate average**; the horizontal axis plots the country's climate average
+relative to **its own average across all technologies**. The vertical axis asks
+whether it makes sense to invest in a particular country conditional on wanting to
+invest in climate technology; the horizontal axis asks whether it makes sense to
+focus on climate technology conditional on focusing on a particular country. ASEAN
+members are drawn in green and always labelled.
+
+## Figure 2: Climate gap scatter, ASEAN highlighted {.figtitle}
+
+```{r fig2-gap-controls, echo=FALSE, results='asis'}
+# per (universe, measure) country-level gap data (measure: "returns" or "value")
+gap_for <- function(multi_only, measure) {
+  w  <- if (multi_only) "AND p.fam_size_min2" else ""
+  me <- if (measure == "returns")
+          "CASE WHEN cf.cost > 0 THEN ((cf.alpha+1)/cf.cost)*cf.ev_global*(CASE WHEN cf.pv<=2*cf.cost THEN 1 ELSE 0 END) END"
+        else "cf.ev_global"
+  d <- q(sprintf("
+    WITH cf AS (SELECT DISTINCT ON (p.ctry_code, p.docdb_family_id)
+          p.ctry_code, p.docdb_family_id, p.ev_global, p.cost, p.pv, p.alpha
+        FROM patent_database p WHERE p.ev_global IS NOT NULL AND p.ctry_code IS NOT NULL %s),
+    base AS (SELECT cf.ctry_code, %s AS m, (a.docdb_family_id IS NOT NULL) AS is_green
+        FROM cf LEFT JOIN green_fams a ON cf.docdb_family_id = a.docdb_family_id),
+    overall AS (SELECT ctry_code, avg(m) o FROM base GROUP BY ctry_code),
+    green AS (SELECT ctry_code, avg(m) a, count(*) green_n FROM base WHERE is_green GROUP BY ctry_code),
+    gavg AS (SELECT avg(CASE WHEN is_green THEN m END) gg FROM base)
+    SELECT o.ctry_code AS ctry_code, g.green_n AS green_families,
+           g.a / gg.gg AS green_glob_ratio, g.a / NULLIF(o.o,0) AS green_gap,
+           CASE WHEN cl.is_hic THEN 'High income' WHEN cl.is_lmic THEN 'Low & middle income' ELSE 'Other' END AS income
+    FROM green g JOIN overall o USING (ctry_code) CROSS JOIN gavg gg
+    LEFT JOIN country_lookup cl ON g.ctry_code = cl.ctry_code WHERE g.green_n >= 25", w, me))
+  d$Country <- cname(d$ctry_code)
+  # ASEAN first, so the colouring matches the groups in Figure 1.
+  d$grp_disp <- factor(
+    ifelse(d$ctry_code %in% ASEAN, "ASEAN",
+    ifelse(d$ctry_code == "CN", "China",
+    ifelse(d$income == "High income", "HIC",
+    ifelse(d$income == "Low & middle income", "EMDE ex China", NA_character_)))),
+    levels = GRPS)
+  d
+}
+
+# Interactive scatter (ggiraph): hover a dot for country + values. Every ASEAN
+# member is labelled; for the other groups only the largest by climate-family
+# count are, to keep the plot legible.
+scatter_for <- function(multi_only, measure, emde_n = 18, hic_n = 10) {
+  d <- gap_for(multi_only, measure)
+  ml <- if (measure == "returns") "global returns to R&D" else "global spillover value"
+  d$grp_rank <- stats::ave(-d$green_families, d$grp_disp,
+                           FUN = function(x) rank(x, ties.method = "first"))
+  d$lab <- ifelse(
+    (d$grp_disp == "ASEAN") |
+    (d$grp_disp == "EMDE ex China" & d$grp_rank <= emde_n) |
+    (d$grp_disp == "HIC"           & d$grp_rank <= hic_n) |
+    (d$grp_disp == "China"),
+    d$Country, "")
+  d$is_asean <- d$grp_disp == "ASEAN"
+  vf <- function(x) formatC(x, format = "fg", digits = 2)
+  d$tip <- sprintf(
+    "%s\nClimate innovations: %s\nClimate gap (x): %s\nvs global climate avg (y): %s",
+    d$Country, scales::comma(d$green_families), vf(d$green_gap), vf(d$green_glob_ratio))
+  g <- ggplot(d, aes(green_gap, green_glob_ratio)) +
+    geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60") +
+    geom_vline(xintercept = 1, linetype = "dashed", colour = "grey60") +
+    ggiraph::geom_point_interactive(
+      aes(size = log10(green_families), colour = grp_disp,
+          tooltip = tip, data_id = ctry_code,
+          alpha = is_asean, stroke = is_asean)) +
+    ggrepel::geom_text_repel(
+      aes(label = lab, fontface = ifelse(is_asean, "bold", "plain")),
+      colour = ifelse(d$is_asean, COLS4[["ASEAN"]], "#1d1d1d"),
+      size = 3.2, max.overlaps = 22, segment.colour = "grey70",
+      show.legend = FALSE, seed = 1) +
+    scale_size_continuous(name = "Climate innovations", range = c(1.5, 9),
+                          breaks = 2:6, labels = function(b) scales::comma(10^b)) +
+    scale_alpha_manual(values = c(`FALSE` = 0.55, `TRUE` = 0.95), guide = "none") +
+    scale_discrete_manual("stroke", values = c(`FALSE` = 0.3, `TRUE` = 1.1),
+                          guide = "none") +
+    scale_colour_manual(name = "Country group", na.translate = FALSE,
+                        values = COLS4, breaks = GRPS, labels = LABS4) +
+    labs(x = paste0("Climate gap  (climate avg ", ml, " / country overall avg)"),
+         y = paste0("vs global average  (climate avg ", ml, " / global climate avg)")) +
+    theme_minimal(base_size = 12)
+  ggiraph::girafe(ggobj = g, width_svg = 9, height_svg = 5.6,
+    options = list(
+      ggiraph::opts_sizing(rescale = TRUE, width = 1),
+      ggiraph::opts_tooltip(css = "background:#fff;border:1px solid #999;border-radius:3px;padding:4px 8px;font-size:12px;color:#222;white-space:pre-line;"),
+      ggiraph::opts_hover(css = "stroke:#000;stroke-width:1px;"),
+      ggiraph::opts_hover_inv(css = "opacity:0.25;"),
+      ggiraph::opts_toolbar(saveaspng = FALSE)))
+}
+
+cat('
+<style>
+.f2switch{position:relative;display:inline-block;width:44px;height:22px;vertical-align:middle;margin:0 8px;}
+.f2switch input{opacity:0;width:0;height:0;}
+.f2slide{position:absolute;cursor:pointer;inset:0;background:#bbb;border-radius:22px;transition:.2s;}
+.f2slide:before{content:"";position:absolute;height:16px;width:16px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.2s;}
+.f2switch input:checked + .f2slide{background:#2c7fb8;}
+.f2switch input:checked + .f2slide:before{transform:translateX(22px);}
+.f2cur{font-weight:bold;} .f2off{color:#888;}
+</style>
+<div style="font-family:sans-serif;font-size:14px;margin-bottom:10px;">
+  <strong>Universe:</strong>
+  <span id="f2lab-all" class="f2cur">All innovations</span>
+  <label class="f2switch"><input type="checkbox" id="f2u" onchange="f2upd()"><span class="f2slide"></span></label>
+  <span id="f2lab-multi" class="f2off">Multi-country patents</span>
+  &nbsp;&nbsp; <strong>Measure:</strong>
+  <select id="f2m" onchange="f2upd()" style="margin-left:6px;">
+    <option value="value" selected>Average global spillover value</option>
+    <option value="returns">Average global returns to R&amp;D</option>
+  </select>
+</div>
+<script>
+function f2upd(){
+  var u=document.getElementById("f2u").checked?"multi":"all";
+  var m=document.getElementById("f2m").value;
+  document.getElementById("f2lab-all").className=(u==="all")?"f2cur":"f2off";
+  document.getElementById("f2lab-multi").className=(u==="multi")?"f2cur":"f2off";
+  ["all","multi"].forEach(function(uu){["returns","value"].forEach(function(mm){
+    var k=uu+"-"+mm, on=(uu===u&&mm===m);
+    var sc=document.getElementById("f2sc-"+k); if(sc) sc.style.display=on?"":"none";
+  });});
+}
+</script>')
+```
+
+```{r fig2-scatter, echo=FALSE}
+# One girafe per Universe x Measure combo, shown/hidden by f2upd();
+# default = all innovations, spillover value.
+.combos <- c("all-value", "all-returns", "multi-value", "multi-returns")
+.f2scat <- lapply(.combos, function(k) {
+  parts <- strsplit(k, "-")[[1]]
+  tags$div(id = paste0("f2sc-", k),
+           style = if (k == "all-value") "" else "display:none;",
+           scatter_for(parts[1] == "multi", parts[2]))
+})
+htmltools::browsable(htmltools::tagList(
+  tags$div(style = "font-weight:400;font-size:90%;text-align:center;margin-bottom:2px;",
+           htmltools::HTML("Climate gap scatter &mdash; hover a dot for country and values")),
+  .f2scat,
+  tags$script(htmltools::HTML("if(window.f2upd)f2upd();"))))
+```
+
+::: fignote
+**Note.** Interactive. A scatter over countries with at least 25
+climate-technology families, each bubble sized by log10(number of climate
+families) — the size legend is labelled with the corresponding actual counts.
+*x* = the climate gap (the country's climate average ÷ its own all-technology
+average); *y* = the country's climate average relative to the **global climate
+average**. Dashed lines mark parity on each axis. **ASEAN members are drawn in
+green, with a heavier outline, and every one of them is labelled**; for the other
+groups only the largest countries by climate-family count are labelled, but
+**hovering any dot** gives its name, climate-innovation count and both axis
+values. The **Measure** dropdown chooses the underlying quantity — average
+**global spillover value** (default) or average **global returns to R&D** — and
+the **Universe** toggle switches between all and multi-country patents.
+:::
+
+```{r asean-scatter-summary, include=FALSE}
+asean_rows <- function(mo, me) {
+  d <- gap_for(mo, me)
+  d <- d[d$grp_disp == "ASEAN", ]
+  d[order(-d$green_families), ]
+}
+as_  <- asean_rows(FALSE, "value")     # default view
+as_r <- asean_rows(FALSE, "returns")   # same universe, returns measure
+as_m <- asean_rows(TRUE,  "value")     # multi-country patents, value
+
+both   <- as_$Country[as_$green_gap > 1 & as_$green_glob_ratio > 1]
+both_r <- as_r$Country[as_r$green_gap > 1 & as_r$green_glob_ratio > 1]
+n_right <- sum(as_$green_gap > 1)
+ph  <- as_[as_$ctry_code == "PH", ]
+sg  <- as_[as_$ctry_code == "SG", ]
+sgm <- as_m[as_m$ctry_code == "SG", ]
+med_y  <- median(as_$green_glob_ratio)
+med_ym <- median(as_m$green_glob_ratio)
+
+# Citations and the multi-country share of each group's climate families, for
+# the claims in "What to take from this".
+qual <- q(sprintf("
+  WITH g AS (SELECT DISTINCT ON (grp, docdb_family_id) * FROM (
+    SELECT %s AS grp, p.docdb_family_id, p.cit_count, p.fam_size_min2,
+           (a.docdb_family_id IS NOT NULL) AS is_green
+    FROM patent_database p
+    JOIN country_lookup cl ON p.ctry_code = cl.ctry_code
+    LEFT JOIN green_fams a ON p.docdb_family_id = a.docdb_family_id
+    WHERE p.ctry_code IS NOT NULL AND p.ev_global IS NOT NULL))
+  SELECT grp,
+         avg(CASE WHEN is_green THEN cit_count END) AS cit_green,
+         avg(CASE WHEN is_green THEN CAST(fam_size_min2 AS INT) END) AS multi_share
+  FROM g WHERE grp IS NOT NULL GROUP BY grp", grp_case))
+qv <- function(g, col) qual[[col]][qual$grp == g]
+```
+
+Six ASEAN members clear the 25-family threshold and appear on the chart. In the
+default view **all `r n_right` of them sit to the right of the vertical parity
+line**: relative to everything else these countries patent, climate technology is
+where they are comparatively strong. `r length(both)` of the six are above average
+on **both** axes (`r paste(both, collapse = ", ")`) — the quadrant where climate
+technology is both a domestic strength and internationally competitive. Switching
+the **Measure** to returns to R&D leaves that unchanged
+(`r paste(both_r, collapse = ", ")`).
+
+**The Philippines is the instructive exception.** It has the largest climate gap in
+the region — `r sprintf("%.2f", ph$green_gap)` on the horizontal axis, further right
+than any ASEAN peer — and yet sits at `r sprintf("%.2f", ph$green_glob_ratio)` on
+the vertical, far below the global climate average. Climate technology is clearly
+what Philippine innovation is *about*, relative to its other patenting; the
+individual innovations are simply not worth much by global standards. A high climate
+gap is a statement about the composition of a country's portfolio, not about quality.
+
+**The premium shrinks in the higher-quality universe.** Flip the **Universe**
+toggle to multi-country patents and the ASEAN dots collapse toward parity on the
+vertical axis: Singapore falls from `r sprintf("%.2f", sg$green_glob_ratio)` to
+`r sprintf("%.2f", sgm$green_glob_ratio)`, and the regional median from
+`r sprintf("%.2f", med_y)` to `r sprintf("%.2f", med_ym)`. Among families filed in
+at least two jurisdictions, ASEAN's climate innovations are roughly average rather
+than exceptional. Part of that is a shift in the comparison rather than in ASEAN —
+the global climate benchmark rises too once single-jurisdiction filings are dropped
+— but it does mean the size of the gap in Figure 1 should not be read as a
+quality ranking.
+
+# What to take from this
+
+**ASEAN is not yet a producer of climate technology at any meaningful scale.**
+`r scales::percent(donut$pct[donut$grp == "ASEAN"], accuracy = 0.01)` of world
+climate innovation, against a region of nearly 700 million people and the world's
+fifth-largest economic bloc, is a very small number. On counts, the region is
+closer to a rounding error than to a player.
+
+**What it does produce is unusually valuable.** On every value-based metric in
+Figure 1 — spillover value, returns to R&D — ASEAN's climate innovations beat the
+high-income average, and they beat China's by a wide margin. They are not marginal
+filings: `r scales::percent(qv("ASEAN", "multi_share"), accuracy = 1)` are filed in
+at least two jurisdictions, the highest share of the four groups
+(HIC `r scales::percent(qv("HIC", "multi_share"), accuracy = 1)`,
+China `r scales::percent(qv("China", "multi_share"), accuracy = 1)`), and they
+collect `r sprintf("%.2f", qv("ASEAN", "cit_green"))` forward citations on average
+against `r sprintf("%.2f", qv("HIC", "cit_green"))` in HIC.
+
+**But the value story is mostly Singapore.** Any policy conclusion that treats
+"ASEAN" as one innovation system will get this wrong. The useful question is not
+why ASEAN performs well on value, but why the rest of the region produces so few
+climate innovations given how much climate adaptation and mitigation it is going
+to have to do.
+
+**The scatter suggests where the headroom is.** Every ASEAN country on the chart
+sits to the right of the vertical parity line: relative to everything else they
+patent, climate technology is already where they are strongest. That is an argument
+for building on an existing comparative advantage rather than starting from scratch
+— though the multi-country view is a reminder that the region's climate patents are
+mostly not filed abroad, which is where their value would have to be realised.
+
+# Method and caveats
+
+Innovation is measured as DOCDB patent families, 2013-2022, attributed to a country
+by the location of inventors and of the patent owner; attributions arising only from
+a holder registered in a well-known offshore location (Cayman Islands, BVI, Bermuda,
+Bahamas, Panama, Barbados) are dropped unless an inventor is based there. "Climate
+technology" is the full CPC Y02 umbrella, which covers both mitigation and adaptation
+and is broad — it includes, for example, efficiency improvements in conventional
+technologies.
+
+Spillover value is the expected value of global knowledge spillovers from an
+innovation, and the returns index scales that by estimated R&D cost and patent
+survival; both come from the Innovation Strategy Explorer and are described in the
+[green-technology dashboard](green-technology-innovation.html) this note builds on.
+
+ASEAN is treated as a country group tested before the income groups, so Singapore and
+Brunei appear under ASEAN rather than HIC. Country-level counts are not additive
+across groups: a family with inventors in two groups is counted once in each.
+
+Timor-Leste, which joined ASEAN in October 2025, is included in the group definition
+but has no climate patent families in this window.
